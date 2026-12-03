@@ -7,6 +7,24 @@ from pathlib import Path
 WORKFLOW = Path(__file__).resolve().parents[1] / ".github/workflows/codeql.yml"
 
 
+# Reviewed upstream commits: v4.39.3 and v4.39.4 (Dependabot #722).
+CODEQL_APPROVED_PINS = (
+    "33d7b85da1a04171e211befe2c739303b9a4c066",
+    "1bd86f2fdb4b86187fa4059f16f31a3202acc9ea",
+)
+
+
+def approved_action_sequences():
+    return [
+        [
+            "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+            f"github/codeql-action/init@{pin}",
+            f"github/codeql-action/analyze@{pin}",
+        ]
+        for pin in CODEQL_APPROVED_PINS
+    ]
+
+
 class CodeQLWorkflowTests(unittest.TestCase):
     def test_codeql_init_analyze_share_exact_commit(self):
         """A one-sided Dependabot bump must not silently split action pins."""
@@ -24,6 +42,26 @@ class CodeQLWorkflowTests(unittest.TestCase):
             refs[action] = matches[0]
         self.assertEqual(refs["init"], refs["analyze"])
 
+
+    def test_approved_action_sequences_reject_untrusted_or_mixed_pins(self):
+        current, candidate = approved_action_sequences()
+        self.assertEqual(len(CODEQL_APPROVED_PINS), 2)
+        for pin in CODEQL_APPROVED_PINS:
+            self.assertRegex(pin, r"^[0-9a-f]{40}$")
+        self.assertIn(current, approved_action_sequences())
+        self.assertIn(candidate, approved_action_sequences())
+        invalid_sequences = (
+            [current[0], current[1], candidate[2]],
+            [current[0], candidate[1], current[2]],
+            [current[0], "github/codeql-action/init@" + "0" * 40,
+             "github/codeql-action/analyze@" + "0" * 40],
+            [*current, "other/action@" + "0" * 40],
+            [current[0], "github/codeql-action/init@v4",
+             "github/codeql-action/analyze@v4"],
+        )
+        for actions in invalid_sequences:
+            with self.subTest(actions=actions):
+                self.assertNotIn(actions, approved_action_sequences())
 
     def test_dependabot_groups_codeql_action(self):
         """The two CodeQL entry points must be updated together."""
@@ -54,11 +92,7 @@ class CodeQLWorkflowTests(unittest.TestCase):
             for line in content.splitlines()
             if line.strip().startswith("uses: ")
         ]
-        self.assertEqual(actions, [
-            "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
-            "github/codeql-action/init@33d7b85da1a04171e211befe2c739303b9a4c066",
-            "github/codeql-action/analyze@33d7b85da1a04171e211befe2c739303b9a4c066",
-        ])
+        self.assertIn(actions, approved_action_sequences())
         for forbidden in (
             "pull_request_target:", "workflow_dispatch:", "workflow_run:",
             "secrets.", "contents: write", "actions: write", "deploy",
