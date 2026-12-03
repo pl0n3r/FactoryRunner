@@ -1,12 +1,12 @@
 /** Reversible, synthetic OFFLINE_ONLY bootstrap. Never runs the actual runner. */
 import { createHash, randomUUID } from 'node:crypto';
-import { closeSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, realpathSync, renameSync, unlinkSync, writeFileSync, type Stats } from 'node:fs';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { observeLocal, portablePreflight, type PortableReport } from './portable-preflight.ts';
 
-export type Action = 'doctor' | 'install' | 'start' | 'stop' | 'status' | 'update' | 'rollback';
+export type Action = 'doctor' | 'install' | 'start' | 'stop' | 'status' | 'update' | 'rollback' | 'uninstall';
 type Phase = 'NOT_INSTALLED' | 'STOPPED' | 'SIMULATED_ACTIVE';
 type Release = { version: string; sha: string };
 type State = { schema_version: 1; release: Release; previous: Release | null; phase: Exclude<Phase, 'NOT_INSTALLED'> };
@@ -16,7 +16,7 @@ export type Result = { schema_version: 1; scope: 'OFFLINE_ONLY'; status: 'SUPPOR
   authority: 'unchanged'; network_access: false; production_execution: false; reason?: string };
 const SHA = /^[0-9a-f]{64}$/;
 const VERSION = /^(0|[1-9]\d{0,8})\.(0|[1-9]\d{0,8})\.(0|[1-9]\d{0,8})$/;
-const ACTIONS: ReadonlySet<Action> = new Set(['doctor', 'install', 'start', 'stop', 'status', 'update', 'rollback']);
+const ACTIONS: ReadonlySet<Action> = new Set(['doctor', 'install', 'start', 'stop', 'status', 'update', 'rollback', 'uninstall']);
 const sortedKeys = (value: object): string => Object.keys(value).sort((a, b) => a.localeCompare(b, 'en')).join(',');
 class OfflineError extends Error { readonly code: string; constructor(code: string) { super(code); this.code = code; } }
 const reject = (code: string): never => { throw new OfflineError(code); };
@@ -45,7 +45,9 @@ function loadState(workspace: string): State | null {
   const file = join(workspace, 'state.json');
   if (!existsSync(workspace) || !existsSync(file)) return null;
   if (!safeFile(file)) reject('UNSAFE_WORKSPACE');
-  const raw = readFileSync(file, 'utf8');
+  return parseState(readFileSync(file, 'utf8'));
+}
+function parseState(raw: string): State {
   if (raw.length > 1024) reject('INVALID_STATE');
   let data: unknown;
   try { data = JSON.parse(raw); } catch { return reject('INVALID_STATE'); }
@@ -68,7 +70,9 @@ function localRelease(root: string, opts: Pick<Options, 'artifact' | 'sha'>): Re
       !/^release-[A-Za-z0-9_.-]+\.json$/.test(basename(source)) || !SHA.test(sha)) reject('INVALID_ARTIFACT');
   const releases = dirname(source);
   if (!existsSync(releases) || !lstatSync(releases).isDirectory() || realpathSync(releases) !== join(realpathSync(root), 'releases') || !safeFile(source) || !existsSync(source)) reject('INVALID_ARTIFACT');
-  const bytes = readFileSync(source);
+  return parseRelease(source, sha, readFileSync(source));
+}
+function parseRelease(source: string, sha: string, bytes: Buffer): Release {
   if (bytes.length > 1024 || createHash('sha256').update(bytes).digest('hex') !== sha) reject('ARTIFACT_SHA_MISMATCH');
   let parsed: unknown;
   try { parsed = JSON.parse(bytes.toString('utf8')); } catch { return reject('INVALID_ARTIFACT'); }
@@ -156,6 +160,115 @@ function prepareWorkspace(root: string, workspace: string, action: Action): bool
   if (!lstatSync(workspace).isDirectory() || realpathSync(workspace) !== join(realpathSync(root), 'runner')) reject('UNSAFE_WORKSPACE');
   return true;
 }
+/** Uninstall alone requires a private workspace and stable identities through deletion. */
+function statIfPresent(path: string): Stats | null {
+  try { return lstatSync(path); } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
+    throw error;
+  }
+}
+function sameIdentity(a: Stats, b: Stats): boolean {
+  return a.dev === b.dev && a.ino === b.ino;
+}
+function privateDirectory(path: string, expected: Stats): void {
+  const now = lstatSync(path);
+  if (!now.isDirectory() || !sameIdentity(now, expected) || (now.mode & 0o077) !== 0 ||
+      (typeof process.getuid === 'function' && now.uid !== process.getuid())) reject('UNSAFE_WORKSPACE');
+}
+function singleFile(path: string): Stats {
+  const stat = lstatSync(path);
+  if (!stat.isFile() || stat.nlink !== 1 || stat.size > 1024 ||
+      (typeof process.getuid === 'function' && stat.uid !== process.getuid()) || !safeFile(path)) reject('UNSAFE_WORKSPACE');
+  return stat;
+}
+function unchangedFile(expected: Stats, actual: Stats): void {
+  if (!sameIdentity(expected, actual) || actual.nlink !== 1 || expected.size !== actual.size ||
+      expected.mtimeMs !== actual.mtimeMs || expected.ctimeMs !== actual.ctimeMs) reject('WORKSPACE_CHANGED');
+}
+function onlyOwnedEntries(workspace: string): void {
+  if (readdirSync(workspace).some(name => name !== 'operation.lock' && name !== 'state.json')) reject('UNSAFE_WORKSPACE');
+}
+function readBounded(fd: number): Buffer {
+  const bytes = Buffer.alloc(1025);
+  let length = 0;
+  while (length < bytes.length) {
+    const count = readSync(fd, bytes, length, bytes.length - length, null);
+    if (count === 0) break;
+    length += count;
+  }
+  if (length > 1024) reject('INVALID_STATE');
+  return bytes.subarray(0, length);
+}
+function verifyUninstallRelease(root: string, release: Release): () => void {
+  const releases = join(root, 'releases');
+  const directory = lstatSync(releases);
+  if (!directory.isDirectory() || realpathSync(releases) !== join(realpathSync(root), 'releases')) reject('INVALID_ARTIFACT');
+  const file = join(releases, `release-${release.version}.json`);
+  const before = singleFile(file);
+  const verify = () => {
+    if (!sameIdentity(directory, lstatSync(releases)) || realpathSync(releases) !== join(realpathSync(root), 'releases')) reject('WORKSPACE_CHANGED');
+    unchangedFile(before, singleFile(file));
+  };
+  const fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    unchangedFile(before, fstatSync(fd));
+    parseRelease(file, release.sha, readBounded(fd));
+    unchangedFile(before, fstatSync(fd));
+    verify();
+  } finally { closeSync(fd); }
+  return verify;
+}
+function uninstall(root: string, workspace: string): Result {
+  const rootStat = lstatSync(root), workspaceStat = statIfPresent(workspace);
+  const absent = () => envelope('uninstall', null, 'SUPPORTED_OFFLINE', 'NOT_INSTALLED');
+  if (workspaceStat === null) return absent();
+  const verifyDirectories = () => {
+    privateDirectory(root, rootStat);
+    privateDirectory(workspace, workspaceStat);
+    sandbox(workspace);
+  };
+  verifyDirectories();
+  const lock = join(workspace, 'operation.lock');
+  let fd: number;
+  try { fd = openSync(lock, 'wx', 0o600); } catch { return reject('WORKSPACE_BUSY'); }
+  try {
+    const lockStat = fstatSync(fd);
+    const verifyLock = () => unchangedFile(lockStat, singleFile(lock));
+    try {
+      verifyDirectories();
+      verifyLock();
+      onlyOwnedEntries(workspace);
+      const file = join(workspace, 'state.json');
+      if (statIfPresent(file) === null) return absent();
+      const before = singleFile(file);
+      const stateFd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+      try {
+        unchangedFile(before, fstatSync(stateFd));
+        const raw = readBounded(stateFd).toString('utf8');
+        const state = parseState(raw);
+        // Only remove the exact serialization produced by persist, not edited or ambiguous JSON.
+        if (raw !== JSON.stringify(state)) reject('INVALID_STATE');
+        if (state.phase !== 'STOPPED') reject('STOP_REQUIRED');
+        const verifyRelease = verifyUninstallRelease(root, state.release);
+        const verifyPrevious = state.previous && verifyUninstallRelease(root, state.previous);
+        verifyDirectories();
+        verifyLock();
+        onlyOwnedEntries(workspace);
+        verifyRelease();
+        if (verifyPrevious) verifyPrevious();
+        unchangedFile(before, fstatSync(stateFd));
+        unchangedFile(before, singleFile(file));
+        unlinkSync(file);
+        return envelope('uninstall', null, 'SUPPORTED_OFFLINE');
+      } finally { closeSync(stateFd); }
+    } finally {
+      // Never remove a lock whose directory or identity has changed.
+      verifyDirectories();
+      verifyLock();
+      unlinkSync(lock);
+    }
+  } finally { closeSync(fd); }
+}
 function statusResult(root: string, workspace: string): Result {
   const state = loadState(workspace);
   if (!state) return envelope('status', null, 'UNAVAILABLE', 'NOT_INSTALLED');
@@ -168,6 +281,10 @@ export function portableBootstrap(action: Action, opts: Options, observed: Porta
     const { root, workspace } = sandbox(opts.workspace);
     if (observed.status !== 'SUPPORTED_OFFLINE') return envelope(action, null, observed.status, 'CAPABILITY_UNAVAILABLE');
     if (action === 'doctor') return envelope(action, null, observed.status);
+    if (action === 'uninstall') {
+      if (opts.artifact !== undefined || opts.sha !== undefined) reject('INVALID_ARGUMENTS');
+      return uninstall(root, workspace);
+    }
     const target = action === 'install' || action === 'update' ? localRelease(root, opts) : null;
     if (!prepareWorkspace(root, workspace, action)) return envelope(action, null, 'UNAVAILABLE', 'NOT_INSTALLED');
     if (action === 'status') return statusResult(root, workspace);

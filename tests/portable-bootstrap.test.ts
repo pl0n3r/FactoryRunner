@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createHash } from 'node:crypto';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync, renameSync } from 'node:fs';
+import fs from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
@@ -217,4 +219,135 @@ test('AC-02/03: CLI emits one sanitized JSON and never starts a service', (t) =>
   assert.equal(payload.production_execution, false);
   assert.doesNotMatch(result.stdout + result.stderr, /TOP_SECRET_LOCAL_TOKEN_XYZ|VALIDATED_IN_PRODUCTION|\bREADY\b/);
   assert.equal(payload.status === 'SUPPORTED_OFFLINE', result.status === 0);
+});
+
+test('AC-01 uninstall: absent, stopped, repeated and preserves both releases and root', (t) => {
+  const x = sandbox(t), a = x.asset('1.0.0'), b = x.asset('1.0.1');
+  const opts = { workspace: x.workspace };
+  const outside = join(x.root, 'keep.log');
+  writeFileSync(outside, 'untouched');
+  assert.equal(portableBootstrap('uninstall', opts, good).reason, 'NOT_INSTALLED');
+  assert.equal(existsSync(x.workspace), false);
+  assert.equal(portableBootstrap('install', { ...opts, ...a }, good).phase, 'STOPPED');
+  assert.equal(portableBootstrap('update', { ...opts, ...b }, good).version, '1.0.1');
+  for (let i = 0; i < 2; i++) {
+    const result = portableBootstrap('uninstall', opts, good);
+    assert.equal(result.status, 'SUPPORTED_OFFLINE');
+    assert.equal(result.phase, 'NOT_INSTALLED');
+    assert.equal(result.version, null);
+    assert.equal(result.artifact_sha256, null);
+    assert.equal(result.network_access, false);
+    assert.equal(result.production_execution, false);
+    assert.equal(result.authority, 'unchanged');
+    assert.equal(existsSync(join(x.workspace, 'state.json')), false);
+    assert.equal(existsSync(join(x.workspace, 'operation.lock')), false);
+    assert.equal(existsSync(x.workspace), true);
+  }
+  for (const asset of [a, b]) assert.equal(createHash('sha256').update(readFileSync(asset.artifact)).digest('hex'), asset.sha);
+  assert.equal(readFileSync(outside, 'utf8'), 'untouched');
+  assert.equal(portableBootstrap('install', { ...opts, ...a }, good).phase, 'STOPPED');
+});
+
+test('AC-01 uninstall: active, foreign entries, busy lock, bad args and corrupt state fail closed', (t) => {
+  const x = sandbox(t), a = x.asset('1.0.0'), opts = { workspace: x.workspace };
+  const file = join(x.workspace, 'state.json'), lock = join(x.workspace, 'operation.lock');
+  assert.equal(portableBootstrap('install', { ...opts, ...a }, good).status, 'SUPPORTED_OFFLINE');
+  portableBootstrap('start', opts, good);
+  assert.equal(portableBootstrap('uninstall', opts, good).reason, 'STOP_REQUIRED');
+  portableBootstrap('stop', opts, good);
+  const original = readFileSync(file, 'utf8');
+  assert.equal(portableBootstrap('uninstall', { ...opts, ...a }, good).reason, 'INVALID_ARGUMENTS');
+  writeFileSync(join(x.workspace, 'foreign.log'), 'foreign');
+  assert.equal(portableBootstrap('uninstall', opts, good).reason, 'UNSAFE_WORKSPACE');
+  assert.equal(readFileSync(join(x.workspace, 'foreign.log'), 'utf8'), 'foreign');
+  rmSync(join(x.workspace, 'foreign.log'));
+  writeFileSync(lock, 'held');
+  assert.equal(portableBootstrap('uninstall', opts, good).reason, 'WORKSPACE_BUSY');
+  assert.equal(readFileSync(lock, 'utf8'), 'held');
+  rmSync(lock);
+  assert.equal(readFileSync(file, 'utf8'), original);
+  for (const corrupt of ['{"token":"DO_NOT_LOG"}', original.replace('"schema_version":1', '"schema_version":2,"schema_version":1')]) {
+    writeFileSync(file, corrupt);
+    const result = portableBootstrap('uninstall', opts, good);
+    assert.equal(result.reason, 'INVALID_STATE');
+    assert.equal(readFileSync(file, 'utf8'), corrupt);
+    assert.doesNotMatch(JSON.stringify(result), /DO_NOT_LOG/);
+  }
+  assert.equal(existsSync(lock), false);
+});
+
+test('AC-01 uninstall: rejects symlinks, dangling links and hardlinks without touching targets', (t) => {
+  const x = sandbox(t), a = x.asset('1.0.0'), opts = { workspace: x.workspace };
+  assert.equal(portableBootstrap('uninstall', { workspace: homedir() }, good).reason, 'UNSAFE_WORKSPACE');
+  symlinkSync(join(x.root, 'missing'), x.workspace);
+  assert.equal(portableBootstrap('uninstall', opts, good).status, 'UNAVAILABLE');
+  rmSync(x.workspace);
+  assert.equal(portableBootstrap('install', { ...opts, ...a }, good).status, 'SUPPORTED_OFFLINE');
+  const file = join(x.workspace, 'state.json'), external = join(x.root, 'external.json');
+  const original = readFileSync(file, 'utf8');
+  rmSync(file);
+  writeFileSync(external, original);
+  for (const makeLink of [symlinkSync, linkSync]) {
+    makeLink(external, file);
+    assert.equal(portableBootstrap('uninstall', opts, good).status, 'UNAVAILABLE');
+    assert.equal(readFileSync(external, 'utf8'), original);
+    assert.equal(readFileSync(file, 'utf8'), original);
+    rmSync(file);
+  }
+  symlinkSync(join(x.root, 'missing'), file);
+  assert.equal(portableBootstrap('uninstall', opts, good).status, 'UNAVAILABLE');
+  rmSync(file);
+  writeFileSync(file, original);
+  const artifactLink = join(x.root, 'release-hardlink.json');
+  linkSync(a.artifact, artifactLink);
+  assert.equal(portableBootstrap('uninstall', opts, good).status, 'UNAVAILABLE');
+  assert.equal(readFileSync(file, 'utf8'), original);
+  assert.equal(readFileSync(artifactLink, 'utf8'), readFileSync(a.artifact, 'utf8'));
+});
+
+test('AC-01 uninstall: missing/corrupt previous or current artifact preserves state', (t) => {
+  const x = sandbox(t), a = x.asset('1.0.0'), b = x.asset('1.0.1'), opts = { workspace: x.workspace };
+  portableBootstrap('install', { ...opts, ...a }, good);
+  portableBootstrap('update', { ...opts, ...b }, good);
+  const file = join(x.workspace, 'state.json'), original = readFileSync(file, 'utf8');
+  rmSync(a.artifact);
+  assert.equal(portableBootstrap('uninstall', opts, good).status, 'UNAVAILABLE');
+  x.asset('1.0.0');
+  writeFileSync(b.artifact, 'corrupt');
+  assert.equal(portableBootstrap('uninstall', opts, good).reason, 'ARTIFACT_SHA_MISMATCH');
+  assert.equal(readFileSync(file, 'utf8'), original);
+  assert.equal(existsSync(join(x.workspace, 'operation.lock')), false);
+});
+
+test('AC-01 uninstall: state replaced during verification is not deleted', (t) => {
+  const x = sandbox(t), a = x.asset('1.0.0'), opts = { workspace: x.workspace };
+  portableBootstrap('install', { ...opts, ...a }, good);
+  const file = join(x.workspace, 'state.json'), saved = join(x.root, 'saved.json');
+  const original = readFileSync(file, 'utf8');
+  const realRead = fs.readdirSync;
+  let calls = 0;
+  // Simulate a non-cooperating writer at the second directory validation.
+  const replacement = t.mock.method(fs, 'readdirSync', (...args: Parameters<typeof fs.readdirSync>) => {
+    if (args[0] === x.workspace && ++calls === 2) {
+      renameSync(file, saved);
+      writeFileSync(file, 'foreign replacement');
+    }
+    return Reflect.apply(realRead, fs, args);
+  });
+  syncBuiltinESMExports();
+  try {
+    assert.equal(portableBootstrap('uninstall', opts, good).reason, 'WORKSPACE_CHANGED');
+    assert.equal(readFileSync(file, 'utf8'), 'foreign replacement');
+    assert.equal(readFileSync(saved, 'utf8'), original);
+  } finally { replacement.mock.restore(); syncBuiltinESMExports(); }
+});
+
+test('AC-01 uninstall: CLI rejects unknown flags before touching workspace', (t) => {
+  const x = sandbox(t);
+  const result = spawnSync(process.execPath, ['--experimental-strip-types',
+    fileURLToPath(new URL('../scripts/portable-bootstrap.ts', import.meta.url)),
+    'uninstall', '--workspace', x.workspace, '--force', 'true'], { encoding: 'utf8', timeout: 10_000 });
+  assert.equal(result.status, 1);
+  assert.equal(JSON.parse(result.stdout).reason, 'INVALID_ARGUMENTS');
+  assert.equal(existsSync(x.workspace), false);
 });
