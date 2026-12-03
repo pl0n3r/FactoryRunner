@@ -29,6 +29,7 @@ node --experimental-strip-types scripts/portable-bootstrap.ts start --workspace 
 node --experimental-strip-types scripts/portable-bootstrap.ts stop --workspace "$SANDBOX/runner"
 node --experimental-strip-types scripts/portable-bootstrap.ts update --workspace "$SANDBOX/runner" --artifact "$SANDBOX/releases/release-1.0.1.json" --sha "$SHA256_NEXT"
 node --experimental-strip-types scripts/portable-bootstrap.ts rollback --workspace "$SANDBOX/runner"
+node --experimental-strip-types scripts/portable-bootstrap.ts uninstall --workspace "$SANDBOX/runner"
 ```
 
 `install`/`start`/`stop` y actualización del mismo SHA son idempotentes.
@@ -37,7 +38,17 @@ La actualización exige versión semver superior compatible y `STOPPED`;
 SHA incorrecto, manifiesto alterado o borrado (también en `status`/`start`/`rollback`), path fuera de sandbox, symlink, lock ocupado,
 Node no compatible, host no reconocido o estado corrupto falla cerrado con un
 código estable, **sin imprimir entradas crudas**, sin borrar datos ajenos.
-Solo el fixture temporal se destruye manualmente tras la prueba.
+`uninstall` (#727) solo retira `state.json` reconocido, con workspace privado,
+lock exclusivo, estado `STOPPED` y SHA de los fixtures actual/anterior verificados.
+No acepta `--artifact`, `--sha` ni flags desconocidos. Si no existe estado, devuelve
+`SUPPORTED_OFFLINE` / `NOT_INSTALLED` de forma idempotente sin crear el workspace.
+Rechaza entradas ajenas dentro de `runner`, enlaces simbólicos/duros, corrupción
+(incluida serialización de estado editada), lock ocupado y cambios de identidad
+detectados antes del borrado. Conserva directorios, releases y todo archivo ajeno;
+no hace borrado recursivo. El lock coordina procesos del bootstrap; el sandbox
+privado debe estar bajo control del usuario, no compartido con escritores hostiles
+del mismo UID (Node no ofrece compare-and-unlink atómico). Elimina manualmente
+solo el fixture temporal propio tras la prueba.
 
 ## Compatibilidad y evidencia
 
