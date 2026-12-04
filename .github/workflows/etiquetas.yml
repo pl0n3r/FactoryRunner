@@ -39,7 +39,7 @@ jobs:
       contents: read
       issues: write
       pull-requests: write
-    uses: pl0n3r/factory/.github/workflows/etiquetas-pr.yml@a2a2350b8ce686fda5aa06f49cd0e9accaa9ed98
+    uses: pl0n3r/factory/.github/workflows/etiquetas-pr.yml@777d48df19e9260601ae4bd57e37921a851fe656
     with:
       mode: validate
       language: es
